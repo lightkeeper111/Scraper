@@ -1,0 +1,155 @@
+import asyncio
+from playwright.async_api import async_playwright
+import firebase_admin
+from firebase_admin import credentials, firestore
+from datetime import datetime
+import re
+
+# --- CONFIGURATION ---
+# 1. Download your Service Account Key from Firebase Console -> Project Settings -> Service Accounts
+# 2. Save it as 'serviceAccountKey.json' in this folder.
+CREDENTIALS_FILE = 'serviceAccountKey.json'
+
+# The App ID and User ID must match what you see in your Dashboard URL or Console
+# In a real deployment, these should be environment variables.
+APP_ID = 'default-app-id' 
+USER_ID = 'YOUR_USER_ID_FROM_DASHBOARD' # Look at the URL or Console logs in the React app
+
+# --- SELECTOR CONFIGURATION ---
+# Different sites use different HTML classes for prices. Map them here.
+# You can find these by right-clicking the price on the website and hitting "Inspect".
+COMPETITOR_CONFIG = {
+    'Liquorland': {
+        'price_selector': '.product-price__amount', 
+        'promo_selector': '.product-label--promo'
+    },
+    'Super Liquor': {
+        'price_selector': '.price-display',
+        'promo_selector': '.badge-promotion'
+    },
+    'Countdown': {
+        'price_selector': 'h3[aria-label*="price"]', 
+        'promo_selector': '.special-icon'
+    },
+    # Fallback for generic sites
+    'default': {
+        'price_selector': '[data-testid="price"], .price, .current-price',
+        'promo_selector': '.sale-badge, .promo-text'
+    }
+}
+
+async def extract_price(page, selector):
+    """
+    Finds a price element and cleans the text to return a float.
+    e.g., "$19.99" -> 19.99
+    """
+    try:
+        if not selector:
+            return None
+        
+        # Wait for the element to appear (timeout 5s)
+        element = await page.wait_for_selector(selector, timeout=5000)
+        if not element:
+            return None
+            
+        text = await element.inner_text()
+        
+        # Regex to find the first number (handles $19.99, NZD 19.99, etc)
+        match = re.search(r'(\d+\.?\d*)', text)
+        if match:
+            return float(match.group(1))
+    except Exception as e:
+        print(f"  - Error extracting price: {e}")
+    return None
+
+async def check_promo(page, selector):
+    """Checks if a promo badge exists."""
+    try:
+        if not selector:
+            return False
+        element = await page.query_selector(selector)
+        return element is not None
+    except:
+        return False
+
+async def main():
+    # 1. Initialize Firebase
+    if not firebase_admin._apps:
+        cred = credentials.Certificate(CREDENTIALS_FILE)
+        firebase_admin.initialize_app(cred)
+    
+    db = firestore.client()
+    base_path = f'artifacts/{APP_ID}/users/{USER_ID}'
+    
+    print(f"🚀 Starting Scraper for User: {USER_ID}")
+
+    # 2. Fetch Configured Products & Competitors from Firestore
+    # We assume you have a sub-collection 'product_links' or field on the product 
+    # that maps ProductID -> Competitor URL. 
+    # For this framework, we will simulate the URL fetch or expect a 'target_url' field.
+    
+    products_ref = db.collection(f'{base_path}/products').stream()
+    competitors_ref = db.collection(f'{base_path}/competitors').stream()
+    
+    competitor_map = {c.id: c.to_dict() for c in competitors_ref}
+    products = [ {**p.to_dict(), 'id': p.id} for p in products_ref ]
+    
+    async with async_playwright() as p:
+        # Launch browser (headless=True for server, False to watch it work)
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        
+        # Mimic a real user to avoid blocking
+        await page.set_extra_http_headers({
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        })
+
+        for product in products:
+            print(f"\n🔍 Checking: {product.get('name', 'Unknown Product')}")
+            
+            # NOTE: In a real app, you would likely store specific URLs for each competitor 
+            # inside the product document, e.g., product.links = { 'competitorId_1': 'http://...' }
+            # Here we check if such links exist.
+            links = product.get('links', {})
+            
+            for competitor_id, url in links.items():
+                comp_data = competitor_map.get(competitor_id)
+                if not comp_data:
+                    continue
+                    
+                comp_name = comp_data.get('name', 'default')
+                config = COMPETITOR_CONFIG.get(comp_name, COMPETITOR_CONFIG['default'])
+                
+                print(f"  → Visiting {comp_name}...")
+                
+                try:
+                    await page.goto(url, wait_until='domcontentloaded')
+                    
+                    price = await extract_price(page, config['price_selector'])
+                    is_promo = await check_promo(page, config['promo_selector'])
+                    
+                    if price:
+                        print(f"  ✅ Found Price: ${price} (Promo: {is_promo})")
+                        
+                        # 3. Write to Firestore (Syncs with Dashboard)
+                        new_price_doc = {
+                            'competitorId': competitor_id,
+                            'productId': product['id'],
+                            'price': price,
+                            'isPromo': is_promo,
+                            'date': firestore.SERVER_TIMESTAMP
+                        }
+                        
+                        db.collection(f'{base_path}/prices').add(new_price_doc)
+                    else:
+                        print("  ❌ Could not find price.")
+                        
+                except Exception as e:
+                    print(f"  ⚠️ Error scraping {url}: {e}")
+                    
+        await browser.close()
+        print("\n🏁 Scraping Cycle Complete.")
+
+if __name__ == '__main__':
+    asyncio.run(main())
+
